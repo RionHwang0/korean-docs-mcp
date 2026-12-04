@@ -4,6 +4,10 @@ Text is analyzed with kohybrid's KoreanTokenizer (Kiwi) before it reaches
 SQLite, so ``대한민국에서`` and ``대한민국의`` are both indexed as
 ``대한민국``, and FTS5's built-in BM25 ranks the matches. The original
 Markdown of every chunk is stored alongside for display.
+
+With an embedder (optional), each chunk also gets a dense vector stored in the
+same file, and search fuses the BM25 and vector rankings with reciprocal rank
+fusion.
 """
 
 from __future__ import annotations
@@ -15,11 +19,17 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional
+
+import numpy as np
 
 from kohybrid import KoreanTokenizer
 
 from .documents import chunk_markdown, is_supported, load_markdown, plain_text, title_of
+from .embeddings import from_blobs, to_blob
+
+if TYPE_CHECKING:
+    from .embeddings import Embedder
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -45,10 +55,42 @@ CREATE INDEX IF NOT EXISTS chunks_document ON chunks(document_id, ordinal);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     title, body, tokenize = 'unicode61 remove_diacritics 0'
 );
+CREATE TABLE IF NOT EXISTS chunk_vectors (
+    chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+    vector BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 # Bump when parsing, chunking or tokenizing changes, so old indexes are rebuilt.
-INDEX_VERSION = 1
+INDEX_VERSION = 2
+
+# How many BM25 and vector candidates each side contributes to fusion.
+HYBRID_CANDIDATES = 50
+
+
+def reserve_fusion(keyword: List[int], vector: List[int], k: int) -> List[int]:
+    """Keep the keyword ranking and give the last quarter of the ``k`` slots
+    (at least one) to vector hits the keyword side did not find.
+
+    Morpheme BM25 is hard to beat on questions that share words with the
+    document (KorQuAD Recall@1 0.896, where weighting a multilingual embedding
+    model in by rank fusion lowered it), so the keyword order is never
+    changed; vectors add what keywords cannot reach, such as a paraphrase that
+    shares no word with the text. If the keyword side has fewer hits, vectors
+    fill the rest.
+    """
+    reserved = max(1, k // 4) if vector else 0
+    head = keyword[: max(0, k - reserved)]
+    seen = set(head)
+    extra = [item for item in vector if item not in seen]
+    out = head + extra[: k - len(head)]
+    for item in keyword[len(head):]:
+        if len(out) >= k:
+            break
+        if item not in out:
+            out.append(item)
+    return out[:k]
 
 # BM25 column weights: a match in the document title counts double.
 TITLE_WEIGHT, BODY_WEIGHT = 2.0, 1.0
@@ -82,6 +124,8 @@ class Hit:
     heading: Optional[str]
     score: float
     text: str
+    keyword_rank: Optional[int] = None
+    vector_rank: Optional[int] = None
 
 
 def _fts_query(lexemes: Iterable[str], match_all: bool) -> str:
@@ -91,7 +135,12 @@ def _fts_query(lexemes: Iterable[str], match_all: bool) -> str:
 
 
 class DocumentIndex:
-    def __init__(self, db_path: Path, tokenizer: Optional[KoreanTokenizer] = None) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        tokenizer: Optional[KoreanTokenizer] = None,
+        embedder: Optional["Embedder"] = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.tokenizer = tokenizer or KoreanTokenizer()
@@ -104,15 +153,33 @@ class DocumentIndex:
             # Built by another version of the analyzer: start over so every
             # document is re-read on the next index_documents call.
             self.conn.executescript(
+                "DROP TABLE IF EXISTS chunk_vectors; DROP TABLE IF EXISTS meta; "
                 "DROP TABLE IF EXISTS chunks_fts; DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS documents;"
             )
             self.conn.execute(f"PRAGMA user_version = {INDEX_VERSION}")
         self.conn.executescript(SCHEMA)
+        self.embedder = embedder
+        self._vectors: Optional[tuple] = None  # cached (chunk ids, matrix)
+        if embedder is not None:
+            stored = self.conn.execute("SELECT value FROM meta WHERE key = 'embedding_model'").fetchone()
+            if not stored or stored[0] != embedder.name:
+                # Vectors from another model are not comparable: drop them; they
+                # are recomputed by the next index_documents call.
+                with self.conn:
+                    self.conn.execute("DELETE FROM chunk_vectors")
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model', ?)", (embedder.name,)
+                    )
 
     def close(self) -> None:
         self.conn.close()
 
     # ---------------------------------------------------------------- writing
+
+    @staticmethod
+    def _embedding_text(title: str, heading: Optional[str], text: str) -> str:
+        parts = [title] + ([heading] if heading and heading != title else []) + [plain_text(text)]
+        return "\n".join(" ".join(part.split()) for part in parts if part)
 
     def _lexemes(self, texts: List[str]) -> List[str]:
         plain = [plain_text(text) for text in texts]
@@ -126,7 +193,13 @@ class DocumentIndex:
         chunks = chunk_markdown(markdown)
         title_lexemes = self._lexemes([f"{title} {path.stem}"])[0]
         body_lexemes = self._lexemes([c.text for c in chunks]) if chunks else []
+        vectors = None
+        if self.embedder is not None and chunks:
+            vectors = self.embedder.embed_documents(
+                [self._embedding_text(title, c.heading, c.text) for c in chunks]
+            )
         with self._lock, self.conn:
+            self._vectors = None
             self._delete(str(path))
             cur = self.conn.execute(
                 "INSERT INTO documents (path, title, mtime, size, sha256, chars, markdown, indexed_at) "
@@ -143,7 +216,36 @@ class DocumentIndex:
                     "INSERT INTO chunks_fts (rowid, title, body) VALUES (?, ?, ?)",
                     (cur.lastrowid, title_lexemes, lexemes),
                 )
+                if vectors is not None:
+                    self.conn.execute(
+                        "INSERT INTO chunk_vectors (chunk_id, vector) VALUES (?, ?)",
+                        (cur.lastrowid, to_blob(vectors[chunk.ordinal])),
+                    )
         return doc_id
+
+    def embed_missing(self, batch: int = 64) -> int:
+        """Compute vectors for chunks that have none (e.g. embeddings were just
+        turned on for an existing index). Returns how many were added."""
+        if self.embedder is None:
+            return 0
+        added = 0
+        while True:
+            with self._lock:
+                rows = self.conn.execute(
+                    "SELECT c.id, d.title, c.heading, c.text FROM chunks c JOIN documents d ON d.id = c.document_id "
+                    "LEFT JOIN chunk_vectors v ON v.chunk_id = c.id WHERE v.chunk_id IS NULL LIMIT ?",
+                    (batch,),
+                ).fetchall()
+            if not rows:
+                return added
+            vectors = self.embedder.embed_documents([self._embedding_text(t, h, x) for _, t, h, x in rows])
+            with self._lock, self.conn:
+                self._vectors = None
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO chunk_vectors (chunk_id, vector) VALUES (?, ?)",
+                    [(row[0], to_blob(vector)) for row, vector in zip(rows, vectors)],
+                )
+            added += len(rows)
 
     def _delete(self, path: str) -> bool:
         row = self.conn.execute("SELECT id FROM documents WHERE path = ?", (path,)).fetchone()
@@ -155,8 +257,24 @@ class DocumentIndex:
         self.conn.execute("DELETE FROM documents WHERE id = ?", (row[0],))
         return True
 
+    def remove_tree(self, path: str) -> List[str]:
+        """Remove the document at ``path``, or every document under it if it is
+        a folder. Returns the removed paths."""
+        resolved = str(Path(path).expanduser().resolve())
+        with self._lock:
+            paths = [
+                p for (p,) in self.conn.execute(
+                    "SELECT path FROM documents WHERE path = ? OR path LIKE ? ESCAPE '\\'",
+                    (resolved, _like_prefix(resolved.rstrip(os.sep) + os.sep)),
+                )
+            ]
+        for p in paths:
+            self.remove(Path(p))
+        return sorted(paths)
+
     def remove(self, path: Path) -> bool:
         with self._lock, self.conn:
+            self._vectors = None
             return self._delete(str(Path(path).resolve()))
 
     def index_folder(self, folder: Path, recursive: bool = True) -> IndexReport:
@@ -213,18 +331,20 @@ class DocumentIndex:
         for path in stale:
             self.remove(Path(path))
             report.removed.append(path)
+        if self.embedder is not None:
+            self.embed_missing()
         report.seconds = time.perf_counter() - started
         return report
 
     # ---------------------------------------------------------------- reading
 
-    def search(self, query: str, k: int = 8, path_prefix: Optional[str] = None, match_all: bool = False) -> List[Hit]:
-        lexemes = self.tokenizer.tokenize(query)
+    def _keyword_ranking(self, lexemes: List[str], limit: int, path_prefix: Optional[str], match_all: bool) -> list:
+        """(chunk id, positive BM25 score) best first."""
         if not lexemes:
             return []
         sql = (
-            "SELECT d.path, d.title, c.ordinal, c.heading, bm25(chunks_fts, ?, ?) AS rank, c.text "
-            "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN documents d ON d.id = c.document_id "
+            "SELECT c.id, bm25(chunks_fts, ?, ?) AS rank FROM chunks_fts "
+            "JOIN chunks c ON c.id = chunks_fts.rowid JOIN documents d ON d.id = c.document_id "
             "WHERE chunks_fts MATCH ?"
         )
         params: list = [TITLE_WEIGHT, BODY_WEIGHT, _fts_query(lexemes, match_all)]
@@ -232,11 +352,101 @@ class DocumentIndex:
             sql += " AND d.path LIKE ? ESCAPE '\\'"
             params.append(_like_prefix(str(Path(path_prefix).expanduser().resolve())))
         sql += " ORDER BY rank LIMIT ?"
-        params.append(int(k))
+        params.append(int(limit))
         with self._lock:
             rows = self.conn.execute(sql, params).fetchall()
         # FTS5 bm25() is lower-is-better; report a positive score.
-        return [Hit(path=r[0], title=r[1], chunk=r[2], heading=r[3], score=round(-r[4], 4), text=r[5]) for r in rows]
+        return [(row[0], -row[1]) for row in rows]
+
+    def _vector_matrix(self) -> tuple:
+        with self._lock:
+            if self._vectors is None:
+                rows = self.conn.execute("SELECT chunk_id, vector FROM chunk_vectors ORDER BY chunk_id").fetchall()
+                ids = np.array([row[0] for row in rows], dtype=np.int64)
+                dim = len(rows[0][1]) // 4 if rows else 0
+                self._vectors = (ids, from_blobs([row[1] for row in rows], dim))
+            return self._vectors
+
+    def _vector_ranking(self, query: str, limit: int, path_prefix: Optional[str]) -> list:
+        """(chunk id, cosine similarity) best first."""
+        ids, matrix = self._vector_matrix()
+        if not len(ids):
+            return []
+        scores = matrix @ self.embedder.embed_query(query)
+        if path_prefix:
+            prefix = str(Path(path_prefix).expanduser().resolve())
+            with self._lock:
+                allowed = {
+                    row[0]
+                    for row in self.conn.execute(
+                        "SELECT c.id FROM chunks c JOIN documents d ON d.id = c.document_id "
+                        "WHERE d.path LIKE ? ESCAPE '\\'",
+                        (_like_prefix(prefix),),
+                    )
+                }
+            mask = np.array([int(i) in allowed for i in ids])
+            scores = np.where(mask, scores, -np.inf)
+        top = np.argsort(-scores)[:limit]
+        return [(int(ids[i]), float(scores[i])) for i in top if np.isfinite(scores[i])]
+
+    def search(
+        self,
+        query: str,
+        k: int = 8,
+        path_prefix: Optional[str] = None,
+        match_all: bool = False,
+        mode: str = "auto",
+    ) -> List[Hit]:
+        """Search the index.
+
+        ``mode`` is ``"keyword"`` (BM25 over morphemes), ``"vector"``,
+        ``"hybrid"`` (reciprocal rank fusion of both), or ``"auto"``: hybrid
+        when an embedder is configured, keyword otherwise. ``match_all`` only
+        applies to the keyword side.
+        """
+        if mode == "auto":
+            mode = "hybrid" if self.embedder is not None else "keyword"
+        if mode in ("vector", "hybrid") and self.embedder is None:
+            raise ValueError("Vector search needs embeddings; start the server with --embeddings.")
+        lexemes = self.tokenizer.tokenize(query)
+        keyword: list = []
+        vector: list = []
+        if mode in ("keyword", "hybrid"):
+            keyword = self._keyword_ranking(lexemes, k if mode == "keyword" else HYBRID_CANDIDATES, path_prefix, match_all)
+        if mode in ("vector", "hybrid"):
+            vector = self._vector_ranking(query, k if mode == "vector" else HYBRID_CANDIDATES, path_prefix)
+
+        keyword_rank = {cid: rank for rank, (cid, _) in enumerate(keyword, start=1)}
+        vector_rank = {cid: rank for rank, (cid, _) in enumerate(vector, start=1)}
+        if mode == "hybrid":
+            keyword_score = dict(keyword)
+            vector_score = dict(vector)
+            ids = reserve_fusion([cid for cid, _ in keyword], [cid for cid, _ in vector], k)
+            ranked = [(cid, keyword_score.get(cid, vector_score.get(cid, 0.0))) for cid in ids]
+        else:
+            ranked = (keyword or vector)[:k]
+        if not ranked:
+            return []
+        ids = [cid for cid, _ in ranked]
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT c.id, d.path, d.title, c.ordinal, c.heading, c.text FROM chunks c "
+                f"JOIN documents d ON d.id = c.document_id WHERE c.id IN ({','.join('?' * len(ids))})",
+                ids,
+            ).fetchall()
+        by_id: Dict[int, tuple] = {row[0]: row for row in rows}
+        hits = []
+        for cid, score in ranked:
+            row = by_id.get(cid)
+            if row is None:
+                continue
+            hits.append(
+                Hit(
+                    path=row[1], title=row[2], chunk=row[3], heading=row[4], score=round(score, 4), text=row[5],
+                    keyword_rank=keyword_rank.get(cid), vector_rank=vector_rank.get(cid),
+                )
+            )
+        return hits
 
     def document(self, path: str) -> Optional[dict]:
         resolved = str(Path(path).expanduser().resolve())

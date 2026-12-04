@@ -10,9 +10,15 @@ Methods
   trigram     FTS5's trigram tokenizer (character 3-grams; substring match)
   morphemes   korean-docs-mcp: Kiwi morpheme lexemes from kohybrid, then unicode61
 
+With --embeddings MODEL (needs korean-docs-mcp[embeddings]) it also reports
+  vector      the embedding model alone (cosine similarity)
+  hybrid      morpheme BM25 and vectors fused with reciprocal rank fusion,
+              which is what the server does when started with --embeddings
+
 Usage
   git clone --depth 1 https://github.com/korquad/korquad.github.io
   python benchmarks/korquad.py --data korquad.github.io/dataset/KorQuAD_v1.0_dev.json
+  python benchmarks/korquad.py --data ... --embeddings minilm
 
 KorQuAD 1.0 is licensed CC BY-ND 2.0 KR; it is downloaded, not redistributed.
 """
@@ -102,9 +108,51 @@ def run_morphemes(paragraphs, questions):
     return ranked, ms
 
 
+def run_index_modes(paragraphs, questions, embedder):
+    """Vector-only and hybrid rankings through the package's DocumentIndex."""
+    import numpy as np
+
+    from korean_docs_mcp.embeddings import to_blob
+
+    tokenizer = KoreanTokenizer()
+    results = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        index = DocumentIndex(os.path.join(tmp, "bench.sqlite3"), tokenizer, embedder=embedder)
+        lexemes = index._lexemes(paragraphs)
+        started = time.perf_counter()
+        vectors = embedder.embed_documents(paragraphs)
+        embed_seconds = time.perf_counter() - started
+        with index.conn:
+            # One synthetic document so chunk rows (needed for the joins) exist.
+            index.conn.execute(
+                "INSERT INTO documents (id, path, title, mtime, size, sha256, chars, markdown, indexed_at) "
+                "VALUES (1, '/bench', '', 0, 0, '', 0, '', 0)"
+            )
+            index.conn.executemany(
+                "INSERT INTO chunks (id, document_id, ordinal, heading, start, text) VALUES (?, 1, ?, NULL, 0, ?)",
+                [(i, i, text) for i, text in enumerate(paragraphs)],
+            )
+            index.conn.executemany(
+                "INSERT INTO chunks_fts(rowid, title, body) VALUES (?, '', ?)", enumerate(lexemes)
+            )
+            index.conn.executemany(
+                "INSERT INTO chunk_vectors(chunk_id, vector) VALUES (?, ?)",
+                [(i, to_blob(v)) for i, v in enumerate(vectors)],
+            )
+        for mode in ("vector", "hybrid"):
+            ranked, started = [], time.perf_counter()
+            for question, _ in questions:
+                hits = index.search(question, k=10, mode=mode)
+                ranked.append([h.chunk for h in hits])
+            results[mode] = (ranked, (time.perf_counter() - started) * 1000 / len(questions))
+        index.close()
+    return results, embed_seconds
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", required=True)
+    parser.add_argument("--embeddings", metavar="MODEL", help="also measure vector and hybrid search")
     args = parser.parse_args()
     paragraphs, questions = load(args.data)
     gold = [pid for _, pid in questions]
@@ -118,6 +166,16 @@ def main():
     ranked, ms = run_morphemes(paragraphs, questions)
     m = score(ranked, gold)
     print(f"| korean-docs-mcp (morphemes) | {m['R@1']} | {m['R@5']} | {m['R@10']} | {m['MRR@10']} | {ms:.2f} |")
+    if args.embeddings:
+        from korean_docs_mcp.embeddings import FastEmbedEmbedder
+
+        embedder = FastEmbedEmbedder(args.embeddings)
+        results, embed_seconds = run_index_modes(paragraphs, questions, embedder)
+        for mode, label in (("vector", f"vector only ({embedder.name})"), ("hybrid", "korean-docs-mcp hybrid (morphemes + vector, RRF)")):
+            ranked, ms = results[mode]
+            m = score(ranked, gold)
+            print(f"| {label} | {m['R@1']} | {m['R@5']} | {m['R@10']} | {m['MRR@10']} | {ms:.2f} |")
+        print(f"\nEmbedding {len(paragraphs)} paragraphs took {embed_seconds:.1f} s.")
 
 
 if __name__ == "__main__":

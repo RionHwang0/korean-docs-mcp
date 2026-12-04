@@ -7,9 +7,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
+from .tables import replace_html_tables
+
 HWP_SUFFIXES = {".hwp", ".hwpx"}
+OFFICE_SUFFIXES = {".docx", ".xlsx", ".pptx"}
+PDF_SUFFIXES = {".pdf"}
 TEXT_SUFFIXES = {".md", ".markdown", ".txt"}
-SUPPORTED_SUFFIXES = HWP_SUFFIXES | TEXT_SUFFIXES
+PARSED_SUFFIXES = HWP_SUFFIXES | OFFICE_SUFFIXES | PDF_SUFFIXES
+SUPPORTED_SUFFIXES = PARSED_SUFFIXES | TEXT_SUFFIXES
 
 
 def is_supported(path: Path) -> bool:
@@ -19,17 +24,41 @@ def is_supported(path: Path) -> bool:
 _IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 
 
-def load_markdown(path: Path) -> str:
-    """Return the document as Markdown. HWP/HWPX tables keep their rows and columns.
+def _parse(path: Path) -> str:
+    """Markdown from the parser for this format, with tables as HTML.
 
-    Embedded images are dropped: the parser references image files that are
-    not extracted, and the links only add noise for a reader or a search.
+    Asking for HTML tables keeps ``rowspan``/``colspan``, which
+    :func:`replace_html_tables` turns back into Markdown with merged cells
+    filled in.
     """
     suffix = path.suffix.lower()
     if suffix in HWP_SUFFIXES:
         import unhwp
 
-        markdown = unhwp.to_markdown(str(path))
+        options = unhwp.RenderOptions(table_fallback="html")
+        with unhwp.parse(str(path), render_options=options) as result:
+            return result.markdown
+    if suffix in OFFICE_SUFFIXES:
+        import undoc
+
+        return undoc.parse_file(str(path)).to_markdown(table_fallback="html", include_images=False)
+    import unpdf
+
+    return unpdf.to_markdown(str(path), render_options={"table_fallback": "html"})
+
+
+def load_markdown(path: Path) -> str:
+    """Return the document as Markdown.
+
+    HWP/HWPX (unhwp), DOCX/XLSX/PPTX (undoc) and PDF (unpdf) tables keep
+    their rows and columns, and merged cells are repeated in every row and
+    column they span. Embedded images are dropped: the parsers reference image
+    files that are not extracted, and the links only add noise for a reader or
+    a search.
+    """
+    suffix = path.suffix.lower()
+    if suffix in PARSED_SUFFIXES:
+        markdown = replace_html_tables(_parse(path))
         markdown = _IMAGE.sub("", markdown)
         return re.sub(r"\n{3,}", "\n\n", markdown).strip() + "\n"
     raw = path.read_bytes()
@@ -191,7 +220,7 @@ def plain_text(markdown: str) -> str:
 
 
 # Lines that open Korean press releases and notices but are never the title.
-_BOILERPLATE = re.compile(r"보도\s*(시점|일시|자료)|동정\s*자료|배포\s*(즉시|일시)|^\s*배포|^\d{4}\.\s*\d|^붙\s*임|^참고")
+_BOILERPLATE = re.compile(r"보도\s*(시점|일시|자료)|동정\s*자료|배포\s*(즉시|일시)|^\s*배포|^\d{4}\.\s*\d|^붙\s*임|^참고|^Slide \d+$")
 
 
 def title_of(markdown: str, path: Path) -> str:

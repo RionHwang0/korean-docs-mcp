@@ -7,15 +7,20 @@
 [![korean-docs-mcp MCP server](https://glama.ai/mcp/servers/RionHwang0/korean-docs-mcp/badges/score.svg)](https://glama.ai/mcp/servers/RionHwang0/korean-docs-mcp)
 
 An MCP server that lets Claude, Cursor and other agents search a folder of
-Korean documents (**HWP, HWPX**, Markdown, text) on your own machine.
+Korean documents (**HWP, HWPX, PDF, DOCX, XLSX, PPTX**, Markdown, text) on your
+own machine.
 
-- **Reads HWP and HWPX directly.** Tables come back as Markdown tables with
-  their rows intact, not as a run of cell text.
+- **Reads HWP and HWPX directly**, along with PDF and Office files. Tables come
+  back as Markdown tables with their rows intact, not as a run of cell text.
+- **Merged cells are filled in.** A row under a merged cell repeats its value
+  (`| 교육 | AI 튜터 | 209 |`, not `| | AI 튜터 | 209 |`), so every row a search
+  returns says which group it belongs to.
 - **Search that understands Korean.** Text is split into morphemes with
   [Kiwi](https://github.com/bab2min/kiwipiepy) before it is indexed, so
   `예산을`, `예산의` and `국가예산` all match `예산`. Ranking is BM25.
 - **Local and zero-config.** One SQLite file, no server, no API key, no
-  embeddings to pay for. Documents never leave your machine.
+  embeddings to pay for (an optional local embedding model can be added).
+  Documents never leave your machine.
 - **Incremental.** Re-indexing a folder only re-reads files that changed and
   drops files that were deleted.
 
@@ -74,10 +79,14 @@ There you can browse its tools, check its quality score, and test it online with
 
 | Tool | What it does |
 |---|---|
-| `index_documents(folder, recursive=True)` | Index `.hwp`, `.hwpx`, `.md`, `.txt` files under a folder. Only new or changed files are parsed. |
-| `search(query, limit=8, folder=None, match_all=False)` | BM25 search over morphemes. Each hit has the chunk text, its heading, document path and chunk number. |
-| `read_document(path, chunk=None, max_chars=6000)` | Read a document as Markdown, from the start or around a search hit. Long documents page with `next_offset`. |
-| `list_documents(folder=None)` | Indexed documents with titles and sizes. |
+| `index_documents(folder, recursive=True)` | Index `.hwp`, `.hwpx`, `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.md`, `.txt` files under a folder. Only new or changed files are parsed. |
+| `search(query, limit=8, folder=None, match_all=False, mode="auto")` | BM25 search over morphemes (plus vectors if enabled). Each hit has the chunk text, its heading, document path and chunk number. |
+| `read_document(path, chunk=None, max_chars=6000, offset=None)` | Read a document as Markdown, from the start, around a search hit, or from `offset`. Long documents page with `next_offset`. |
+| `list_documents(folder=None, limit=100, offset=0)` | Indexed documents with titles, sizes and chunk counts, paged. |
+| `remove_document(path)` | Take a document, or every document under a folder, out of the index. Files on disk are never touched. |
+
+Every tool declares MCP annotations (read-only, destructive, idempotent) and
+describes each parameter in its schema.
 
 ## Search quality
 
@@ -97,12 +106,65 @@ Morpheme analysis costs about 0.5 ms per query. Reproduce with
 Indexing 50 real government press releases (HWP and HWPX from korea.kr)
 takes about 3 seconds, and a search takes under 1 ms.
 
+## Optional semantic search
+
+Keyword search over morphemes is the default and needs nothing else. To add
+an embedding model (run locally with ONNX Runtime, no API key, downloaded once
+on first use):
+
+```json
+{
+  "mcpServers": {
+    "korean-docs": {
+      "command": "uvx",
+      "args": ["--from", "korean-docs-mcp[embeddings]", "korean-docs-mcp", "--embeddings"]
+    }
+  }
+}
+```
+
+`--embeddings` uses `multilingual-e5-large` (a 2.2 GB download). It is the
+only model offered that is good at Korean (alone it finds the right KorQuAD
+paragraph first 80% of the time, against 34% for the smaller MiniLM), but it
+is slow on a CPU: about one second per chunk when indexing, so a folder of a
+few hundred documents takes several minutes the first time (later runs only
+embed new or changed files). `--embeddings minilm` (220 MB) is much faster
+and much weaker. Turning embeddings on for an existing index embeds the chunks
+already there on the next `index_documents` call.
+
+How the two are combined was decided by measurement. Morpheme BM25 already
+puts the right KorQuAD paragraph first 90% of the time, and mixing a model's
+ranking in by reciprocal rank fusion (RRF) disturbs those answers: with
+MiniLM it made results worse at every weight tried. So the server keeps the
+keyword ranking as it is and gives the last quarter of the hits to passages
+the keyword search did not return, such as a paraphrase that shares no word
+with the text. That can never push a keyword hit out of the top
+three-quarters, and with e5-large it gives the best Recall@10 of everything
+tried:
+
+| KorQuAD 1.0 dev, 10 hits | Recall@1 | Recall@5 | Recall@10 | MRR@10 |
+|---|---|---|---|---|
+| Keyword (morpheme BM25) | 0.896 | 0.980 | 0.988 | 0.933 |
+| e5-large alone | 0.800 | 0.959 | 0.979 | 0.869 |
+| RRF, e5-large at equal weight | 0.878 | 0.984 | 0.994 | 0.924 |
+| RRF, e5-large at weight 0.1 | 0.897 | 0.984 | 0.990 | 0.935 |
+| **Keyword + reserved slots, e5-large (default)** | **0.896** | **0.980** | **0.995** | **0.934** |
+| MiniLM alone | 0.336 | 0.548 | 0.634 | 0.427 |
+| RRF, MiniLM at equal weight | 0.573 | 0.815 | 0.916 | 0.678 |
+| Keyword + reserved slots, MiniLM | 0.896 | 0.980 | 0.988 | 0.933 |
+
+Reproduce with [`benchmarks/fusion_experiment.py`](benchmarks/fusion_experiment.py).
+
 ## How it works
 
 1. **Parse.** HWP and HWPX are converted to Markdown with
    [unhwp](https://pypi.org/project/unhwp/), which scored best overall in
    [hwp-parser-bench](https://github.com/RionHwang0/hwp-parser-bench)
-   (100% text and 95.5% table cells on public HWPX files).
+   (100% text and 95.5% table cells on public HWPX files); DOCX, XLSX and
+   PPTX with [undoc](https://pypi.org/project/undoc/); PDF with
+   [unpdf](https://pypi.org/project/unpdf-markdown/). Tables are requested as
+   HTML, which keeps `rowspan`/`colspan`, and rewritten as Markdown tables with
+   merged cells repeated in every position they cover.
 2. **Chunk.** Paragraphs are grouped into chunks of up to 1,200 characters
    under their nearest heading. A table is always its own chunk; a long table
    is split by rows with its header repeated in every piece.
@@ -117,9 +179,9 @@ with `--db` or the `KOREAN_DOCS_DB` environment variable.
 
 ## Limits
 
-- Merged table cells are left empty in all but their first row, as the
-  parser emits them; a search for a row's group label may miss later rows.
-- Images, charts and scanned pages are not read.
+- Images, charts and scanned pages are not read (no OCR).
+- PDF text depends on how the file was made: a word broken across a line can
+  come out with a space in it, which a keyword search may miss.
 - No vector search yet. BM25 over morphemes handles keyword-style questions
   well; paraphrased questions with no shared words are not found.
 

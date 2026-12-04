@@ -25,6 +25,7 @@ def docs(tmp_path):
     folder.mkdir()
     shutil.copy(FIXTURES / "04_rowspan_groups.hwpx", folder / "2027 예산.hwpx")
     shutil.copy(FIXTURES / "10_reading_order.hwp", folder / "reading.hwp")
+    shutil.copy(FIXTURES / "plan.pdf", folder / "계획.pdf")
     return folder
 
 
@@ -35,13 +36,17 @@ async def test_stdio_round_trip(tmp_path, docs):
     )
     async with Client(params) as client:
         tools = {tool.name for tool in (await client.list_tools()).tools}
-        assert tools == {"index_documents", "search", "read_document", "list_documents"}
+        assert tools == {"index_documents", "search", "read_document", "list_documents", "remove_document"}
 
         indexed = payload(await client.call_tool("index_documents", {"folder": str(docs)}))
-        assert indexed["indexed"] == 2 and indexed["total_documents"] == 2
+        assert indexed["indexed"] == 3 and indexed["total_documents"] == 3
 
         listed = payload(await client.call_tool("list_documents", {}))
-        assert listed["count"] == 2
+        assert listed["total"] == 3 and listed["count"] == 3 and listed["next_offset"] is None
+        paged = payload(await client.call_tool("list_documents", {"limit": 2}))
+        assert paged["count"] == 2 and paged["next_offset"] == 2
+        rest = payload(await client.call_tool("list_documents", {"limit": 2, "offset": 2}))
+        assert rest["count"] == 1 and rest["next_offset"] is None
 
         found = payload(await client.call_tool("search", {"query": "디지털 교과서 예산", "limit": 3}))
         top = found["hits"][0]
@@ -51,5 +56,28 @@ async def test_stdio_round_trip(tmp_path, docs):
         page = payload(await client.call_tool("read_document", {"path": top["path"], "chunk": top["chunk"]}))
         assert "디지털 교과서" in page["text"]
 
+        pdf = payload(await client.call_tool("search", {"query": "시범 학교 선정", "limit": 1}))
+        assert Path(pdf["hits"][0]["path"]).name == "계획.pdf"
+        assert pdf["mode"] == "keyword"
+
+        no_vectors = payload(await client.call_tool("search", {"query": "학교", "mode": "vector"}))
+        assert "embeddings" in no_vectors["error"]
+
+        whole = payload(await client.call_tool("read_document", {"path": top["path"], "max_chars": 500}))
+        if whole["next_offset"] is not None:
+            more = payload(
+                await client.call_tool("read_document", {"path": top["path"], "offset": whole["next_offset"]})
+            )
+            assert more["offset"] == whole["next_offset"]
+
         missing = payload(await client.call_tool("read_document", {"path": str(docs / "none.hwp")}))
         assert "Not indexed" in missing["error"]
+
+        removed = payload(await client.call_tool("remove_document", {"path": str(docs / "계획.pdf")}))
+        assert removed["count"] == 1
+        assert (docs / "계획.pdf").exists()  # index entry only, file untouched
+        gone = payload(await client.call_tool("search", {"query": "시범 학교 선정"}))
+        assert all(Path(h["path"]).name != "계획.pdf" for h in gone["hits"])
+        folder = payload(await client.call_tool("remove_document", {"path": str(docs)}))
+        assert folder["count"] == 2
+        assert payload(await client.call_tool("list_documents", {}))["total"] == 0
