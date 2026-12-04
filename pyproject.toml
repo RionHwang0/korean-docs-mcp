@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "korean-docs-mcp"
+version = "0.1.0"
+description = "MCP server that lets Claude, Cursor and other agents search local Korean documents (HWP, HWPX, Markdown) with morpheme-aware BM25."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Rion Hwang" }]
+requires-python = ">=3.10"
+keywords = ["mcp", "korean", "hwp", "hwpx", "rag", "search", "bm25", "kiwi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Natural Language :: Korean",
+    "Programming Language :: Python :: 3",
+    "Topic :: Text Processing :: Indexing",
+]
+dependencies = [
+    "mcp>=2.3,<3",
+    "kohybrid>=0.2.1",
+    "unhwp>=0.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+korean-docs-mcp = "korean_docs_mcp.server:main"
+
+[project.urls]
+Homepage = "https://github.com/RionHwang0/korean-docs-mcp"
+Issues = "https://github.com/RionHwang0/korean-docs-mcp/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/korean_docs_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
