@@ -16,6 +16,9 @@ Korean documents (**HWP, HWPX**, Markdown, text) on your own machine.
 - **Incremental.** Re-indexing a folder only re-reads files that changed and
   drops files that were deleted.
 
+Design notes and measurements (in Korean):
+[Claude가 내 컴퓨터의 HWP 공문서를 검색하게 만들기](https://ai-dev.selfdeveloper01.com/posts/korean-docs-mcp/).
+
 ```text
 You: 2027년 예산안에서 디지털 교과서 예산 얼마였는지 찾아줘
 Claude: → search("디지털 교과서 예산")
