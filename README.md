@@ -4,6 +4,7 @@
 
 [![CI](https://github.com/RionHwang0/korean-docs-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/RionHwang0/korean-docs-mcp/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/korean-docs-mcp)](https://pypi.org/project/korean-docs-mcp/)
+[![korean-docs-mcp MCP server](https://glama.ai/mcp/servers/RionHwang0/korean-docs-mcp/badges/score.svg)](https://glama.ai/mcp/servers/RionHwang0/korean-docs-mcp)
 
 An MCP server that lets Claude, Cursor and other agents search a folder of
 Korean documents (**HWP, HWPX**, Markdown, text) on your own machine.
@@ -62,6 +63,12 @@ and search it in plain Korean.
 
 To index folders when the server starts, add them to `args`:
 `["korean-docs-mcp", "--index", "/Users/me/Documents/공문서"]`.
+
+## Try it on Glama
+
+korean-docs-mcp is listed on [Glama](https://glama.ai/mcp/servers/RionHwang0/korean-docs-mcp).
+There you can browse its tools, check its quality score, and test it online with
+[MCP Inspector](https://glama.ai/mcp/inspector) before installing.
 
 ## Tools
 
