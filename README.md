@@ -1,5 +1,7 @@
 # korean-docs-mcp
 
+<!-- mcp-name: io.github.RionHwang0/korean-docs-mcp -->
+
 [![CI](https://github.com/RionHwang0/korean-docs-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/RionHwang0/korean-docs-mcp/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/korean-docs-mcp)](https://pypi.org/project/korean-docs-mcp/)
 

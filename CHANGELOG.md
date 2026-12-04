@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- Listed in the official MCP Registry as `io.github.RionHwang0/korean-docs-mcp`
+  (`server.json`, published from the release workflow). No code changes.
+
 ## 0.1.0
 
 - MCP tools `index_documents`, `search`, `read_document`, `list_documents`.

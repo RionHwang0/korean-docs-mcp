@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.RionHwang0/korean-docs-mcp",
+  "title": "Korean Docs",
+  "description": "Search local Korean documents (HWP, HWPX, Markdown) with morpheme-aware BM25. Tables stay whole.",
+  "repository": {
+    "url": "https://github.com/RionHwang0/korean-docs-mcp",
+    "source": "github"
+  },
+  "websiteUrl": "https://ai-dev.selfdeveloper01.com/posts/korean-docs-mcp/",
+  "version": "0.1.1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "korean-docs-mcp",
+      "version": "0.1.1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
