@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- `verify_excel_claim` checks a figure in an indexed Excel workbook against its
+  source cell, metric, unit and reporting period. The result includes the cells
+  that support the verdict.
+- `find_hwpx_cells` finds text in indexed HWPX tables and returns the source
+  cell and its merged span. Pass the returned reference back to the tool to
+  reopen that cell in the same version of the document.
+
 ## 0.2.0
 
 - **PDF, DOCX, XLSX and PPTX.** PDF is read with unpdf, Office files with

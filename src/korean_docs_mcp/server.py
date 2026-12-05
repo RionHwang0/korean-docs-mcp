@@ -206,8 +206,17 @@ def _indexed_source(path: str, suffix: str) -> Path:
 
 
 @server.tool(title="Verify a number against an indexed workbook", annotations=READ_ONLY)
-def verify_excel_claim(path: str, sheet: str, cell: str, metric: str, value: str,
-                       unit: str, year: int, months: int, region: Optional[str] = None) -> dict:
+def verify_excel_claim(
+    path: Annotated[str, Field(description="Indexed .xlsx path returned by search or list_documents.")],
+    sheet: Annotated[str, Field(description="Worksheet name as it appears in the workbook.")],
+    cell: Annotated[str, Field(description="Address of the numeric cell, e.g. F12.")],
+    metric: Annotated[str, Field(description="Metric label in the claim, e.g. Total revenue.")],
+    value: Annotated[str, Field(description="Claimed number as a string in the stated unit.")],
+    unit: Annotated[str, Field(description="Scale or unit of the claim, e.g. million, percent or per_share.")],
+    year: Annotated[int, Field(description="Claimed reporting year.")],
+    months: Annotated[int, Field(description="Length of the reporting period in months (3, 6, 9 or 12).")],
+    region: Annotated[Optional[str], Field(description="Optional table range including headers, e.g. A4:H28.")] = None,
+) -> dict:
     """Verify the current XLSX source value, scale, metric and reporting period.
 
     Use the path returned by search. Units include one, thousand, million,
@@ -224,8 +233,12 @@ def verify_excel_claim(path: str, sheet: str, cell: str, metric: str, value: str
 
 
 @server.tool(title="Find source cells in an indexed HWPX table", annotations=READ_ONLY)
-def find_hwpx_cells(path: str, text: str = "", limit: Annotated[int, Field(ge=1, le=100)] = 20,
-                    reference: Optional[str] = None) -> dict:
+def find_hwpx_cells(
+    path: Annotated[str, Field(description="Indexed .hwpx path returned by search or list_documents.")],
+    text: Annotated[str, Field(description="Literal text to find in table cells.")] = "",
+    limit: Annotated[int, Field(description="Maximum number of matching cells to return.", ge=1, le=100)] = 20,
+    reference: Annotated[Optional[str], Field(description="Exact reference from a previous hit in this file.")] = None,
+) -> dict:
     """Search current table cells for literal text, or reopen one fingerprinted reference.
 
     Each hit identifies the section, table, source row and column, and merged
