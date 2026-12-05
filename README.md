@@ -10,6 +10,8 @@ An MCP server that lets Claude, Cursor and other agents search a folder of
 Korean documents (**HWP, HWPX, PDF, DOCX, XLSX, PPTX**, Markdown, text) on your
 own machine.
 
+[한국어 체험 가이드 · Excel의 분기·연간 매출 구분하고 HWPX 병합 셀 다시 열기](docs/quickstart-ko.md)
+
 - **Reads HWP and HWPX directly**, along with PDF and Office files. Tables come
   back as Markdown tables with their rows intact, not as a run of cell text.
 - **Merged cells are filled in.** A row under a merged cell repeats its value
