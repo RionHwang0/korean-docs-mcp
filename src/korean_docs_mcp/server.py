@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
+from itertools import islice
+from zipfile import BadZipFile
+from xml.etree.ElementTree import ParseError
 from pathlib import Path
 from typing import Annotated, Literal, Optional
 
@@ -190,6 +193,66 @@ def read_document(
         "next_offset": end if end < len(markdown) else None,
         "text": markdown[start:end],
     }
+
+
+def _indexed_source(path: str, suffix: str) -> Path:
+    doc = get_index().document(path)
+    if doc is None:
+        raise ValueError(f"Not indexed: {path}")
+    source = Path(doc["path"])
+    if source.suffix.lower() != suffix:
+        raise ValueError(f"This tool reads {suffix} files")
+    return source
+
+
+@server.tool(title="Verify a number against an indexed workbook", annotations=READ_ONLY)
+def verify_excel_claim(
+    path: Annotated[str, Field(description="Indexed .xlsx path returned by search or list_documents.")],
+    sheet: Annotated[str, Field(description="Worksheet name as it appears in the workbook.")],
+    cell: Annotated[str, Field(description="Address of the numeric cell, e.g. F12.")],
+    metric: Annotated[str, Field(description="Metric label in the claim, e.g. Total revenue.")],
+    value: Annotated[str, Field(description="Claimed number as a string in the stated unit.")],
+    unit: Annotated[str, Field(description="Scale or unit of the claim, e.g. million, percent or per_share.")],
+    year: Annotated[int, Field(description="Claimed reporting year.")],
+    months: Annotated[int, Field(description="Length of the reporting period in months (3, 6, 9 or 12).")],
+    region: Annotated[Optional[str], Field(description="Optional table range including headers, e.g. A4:H28.")] = None,
+) -> dict:
+    """Verify the current XLSX source value, scale, metric and reporting period.
+
+    Use the path returned by search. Units include one, thousand, million,
+    billion, ten_thousand, hundred_million, percent and per_share. Months can
+    be 3, 6, 9 or 12. Region can bound one table including its headers.
+    Returns match, mismatch or insufficient with the source cell evidence.
+    """
+    from sheetclaim import Claim, verify
+    try:
+        source = _indexed_source(path, ".xlsx")
+        return verify(source, Claim(sheet, cell, metric, value, unit, year, months), region=region).as_dict()
+    except (ValueError, OSError, BadZipFile, ParseError) as exc:
+        return {"error": str(exc)}
+
+
+@server.tool(title="Find source cells in an indexed HWPX table", annotations=READ_ONLY)
+def find_hwpx_cells(
+    path: Annotated[str, Field(description="Indexed .hwpx path returned by search or list_documents.")],
+    text: Annotated[str, Field(description="Literal text to find in table cells.")] = "",
+    limit: Annotated[int, Field(description="Maximum number of matching cells to return.", ge=1, le=100)] = 20,
+    reference: Annotated[Optional[str], Field(description="Exact reference from a previous hit in this file.")] = None,
+) -> dict:
+    """Search current table cells for literal text, or reopen one fingerprinted reference.
+
+    Each hit identifies the section, table, source row and column, and merged
+    span. When reference is supplied, text is ignored. An edited document
+    invalidates references to its previous version.
+    """
+    from hwpxrefs import Document
+    try:
+        doc = Document.open(_indexed_source(path, ".hwpx"))
+        hits = [doc.resolve(reference)] if reference else islice(doc.find(text), limit + 1)
+        cells = [c.as_dict() for c in hits]
+        return {"sha256": doc.sha256, "cells": cells[:limit], "more": len(cells) > limit}
+    except (ValueError, KeyError, OSError, BadZipFile, ParseError) as exc:
+        return {"error": str(exc)}
 
 
 @server.tool(title="List indexed documents", annotations=READ_ONLY)

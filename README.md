@@ -81,6 +81,8 @@ There you can browse its tools, check its quality score, and test it online with
 |---|---|
 | `index_documents(folder, recursive=True)` | Index `.hwp`, `.hwpx`, `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.md`, `.txt` files under a folder. Only new or changed files are parsed. |
 | `search(query, limit=8, folder=None, match_all=False, mode="auto")` | BM25 search over morphemes (plus vectors if enabled). Each hit has the chunk text, its heading, document path and chunk number. |
+| `verify_excel_claim(path, sheet, cell, metric, value, unit, year, months)` | Verify a literal amount against an indexed XLSX file, including the period headers and unit scale. |
+| `find_hwpx_cells(path, text)` | Find HWPX source cells and merged spans. Pass a returned reference to resolve it against the exact file version. |
 | `read_document(path, chunk=None, max_chars=6000, offset=None)` | Read a document as Markdown, from the start, around a search hit, or from `offset`. Long documents page with `next_offset`. |
 | `list_documents(folder=None, limit=100, offset=0)` | Indexed documents with titles, sizes and chunk counts, paged. |
 | `remove_document(path)` | Take a document, or every document under a folder, out of the index. Files on disk are never touched. |

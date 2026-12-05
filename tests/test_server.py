@@ -36,7 +36,7 @@ async def test_stdio_round_trip(tmp_path, docs):
     )
     async with Client(params) as client:
         tools = {tool.name for tool in (await client.list_tools()).tools}
-        assert tools == {"index_documents", "search", "read_document", "list_documents", "remove_document"}
+        assert tools == {"index_documents", "search", "read_document", "list_documents", "remove_document", "verify_excel_claim", "find_hwpx_cells"}
 
         indexed = payload(await client.call_tool("index_documents", {"folder": str(docs)}))
         assert indexed["indexed"] == 3 and indexed["total_documents"] == 3
@@ -81,3 +81,28 @@ async def test_stdio_round_trip(tmp_path, docs):
         folder = payload(await client.call_tool("remove_document", {"path": str(docs)}))
         assert folder["count"] == 2
         assert payload(await client.call_tool("list_documents", {}))["total"] == 0
+
+
+async def test_source_cells_through_stdio(tmp_path, docs):
+    from openpyxl import Workbook
+
+    path = docs / "report.xlsx"
+    wb = Workbook()
+    sheet = wb.active
+    sheet.title = "Budget"
+    for coord, value in {"A1": "단위: 백만원", "B2": "3개월", "B3": 2025,
+                         "A4": "예산", "B4": 7}.items():
+        sheet[coord] = value
+    wb.save(path)
+    params = StdioServerParameters(command=sys.executable,
+                                   args=["-m", "korean_docs_mcp", "--db", str(tmp_path / "sources.sqlite3")])
+    async with Client(params) as client:
+        payload(await client.call_tool("index_documents", {"folder": str(docs)}))
+        claim = {"path": str(path), "sheet": "Budget", "cell": "B4", "metric": "예산",
+                 "value": "7", "unit": "million", "year": 2025, "months": 12}
+        result = payload(await client.call_tool("verify_excel_claim", claim))
+        assert result["status"] == "mismatch" and result["evidence"]["B2"] == "3개월"
+        hwpx = str(docs / "2027 예산.hwpx")
+        hit = payload(await client.call_tool("find_hwpx_cells", {"path": hwpx, "text": "분야"}))["cells"][0]
+        reopened = payload(await client.call_tool("find_hwpx_cells", {"path": hwpx, "reference": hit["reference"]}))
+        assert reopened["cells"] == [hit]
